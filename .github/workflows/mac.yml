@@ -1,0 +1,140 @@
+name: Build LocalBytes Universal
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - source.zip
+      - .github/workflows/mac.yml
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    name: Build native ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            python_arch: arm64
+            arch: arm64
+          - runner: macos-15-intel
+            python_arch: x64
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: ${{ matrix.python_arch }}
+      - name: Extract source
+        run: unzip -q source.zip -d project
+      - name: Build and verify native app
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$EXPECTED_ARCH"
+          bash project/ci/build-native.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.arch }}
+          path: native-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dependencies-${{ matrix.arch }}
+          path: requirements-resolved-${{ matrix.arch }}.txt
+          retention-days: 3
+
+  package:
+    name: Assemble universal DMG
+    needs: native
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: arm64
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: native-*
+          path: artifacts
+      - name: Package one app for both processors
+        run: |
+          unzip -q source.zip -d project
+          python project/ci/package.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: universal-candidate
+          path: LocalBytes-Universal.dmg
+          if-no-files-found: error
+          retention-days: 3
+
+  test:
+    name: Test finished DMG on ${{ matrix.arch }}
+    needs: package
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            python_arch: arm64
+            arch: arm64
+          - runner: macos-15-intel
+            python_arch: x64
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: ${{ matrix.python_arch }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: universal-candidate
+      - name: Test installed app and AI engine
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$EXPECTED_ARCH"
+          unzip -q source.zip -d project
+          python project/ci/test-dmg.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: universal-test-${{ matrix.arch }}
+          path: results/
+          retention-days: 7
+
+  publish:
+    name: Save tested universal download
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: universal-candidate
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LocalBytes-Universal
+          path: LocalBytes-Universal.dmg
+          if-no-files-found: error
